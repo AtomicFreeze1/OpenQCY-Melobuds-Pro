@@ -30,7 +30,7 @@ import android.util.Log
  */
 object BudsPopup {
     private const val TAG = "BudsPopup"
-    private const val QCY_COMPANY_ID = 0x521c
+    const val QCY_COMPANY_ID = 0x521c
     private const val CHANNEL_POPUP = "buds_popup"
     private const val CHANNEL_LIVE = "buds_live"
     private const val ID_POPUP = 0x521c
@@ -135,14 +135,8 @@ object BudsPopup {
         if (now - lastSeen < ABSENCE_MS) return
 
         val vendorId = ((data[0].toInt() and 0xFF) shl 8) or (data[1].toInt() and 0xFF)
-        fun level(b: Byte) = b.toInt() and 0x7F
-        fun charging(b: Byte) = (b.toInt() and 0x80) != 0
         val name = productName(vendorId)
-        val items = listOf(
-            BudsOverlay.Item("L", level(data[5]), charging(data[5])),
-            BudsOverlay.Item("R", level(data[6]), charging(data[6])),
-            BudsOverlay.Item("Case", level(data[7]), charging(data[7])),
-        ).filter { it.level in 1..100 }
+        val items = (BudsOverlay.parse(data) ?: return).filter { it.level in 1..100 }
 
         val shownCard = BudsOverlay.show(ctx, name, items) { clearLive(ctx) }
         showLive(ctx, name, items)
@@ -158,7 +152,7 @@ object BudsPopup {
 
     private fun summary(items: List<BudsOverlay.Item>): String =
         items.joinToString("  ·  ") {
-            "${it.label} ${it.level} %" + if (it.charging) " ⚡" else ""
+            "${it.label} ${it.level}%" + if (it.charging) " ⚡" else ""
         }.ifEmpty { "Earbuds nearby" }
 
     private fun openApp(ctx: Context): PendingIntent = PendingIntent.getActivity(
@@ -279,7 +273,23 @@ class BudsBootReceiver : BroadcastReceiver() {
             Intent.ACTION_MY_PACKAGE_REPLACED,
             // Exempt from Android's implicit-broadcast limits; re-arms the
             // scan if the system dropped it (e.g. Bluetooth toggled).
-            BluetoothDevice.ACTION_ACL_CONNECTED -> BudsPopup.ensureScanning(context, force = true)
+            BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                // Earbuds connected for audio: hide the card, like on iPhone.
+                if (isQcy(context, intent)) BudsOverlay.dismissSoon()
+                BudsPopup.ensureScanning(context, force = true)
+            }
         }
     }
+
+    private fun isQcy(context: Context, intent: Intent): Boolean = runCatching {
+        val device: BluetoothDevice? =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+            }
+        val name = device?.name?.lowercase() ?: ""
+        name.contains("qcy") || name.contains("melo")
+    }.getOrDefault(false)
 }
