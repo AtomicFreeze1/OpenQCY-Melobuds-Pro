@@ -45,6 +45,8 @@ class _ScanScreenState extends ConsumerState<ScanScreen> {
       Permission.bluetoothScan,
       Permission.bluetoothConnect,
     ].request();
+    // Optional: lets the earbuds popup (battery when the case opens) show.
+    await Permission.notification.request();
     final denied = statuses.entries.where((e) => !e.value.isGranted);
     if (denied.isNotEmpty && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
