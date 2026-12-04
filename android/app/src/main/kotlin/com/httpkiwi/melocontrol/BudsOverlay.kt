@@ -1,6 +1,5 @@
 package com.httpkiwi.melocontrol
 
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -22,12 +21,19 @@ import android.widget.TextView
 
 /**
  * AirPods-style card that slides up at the bottom of the screen, over any
- * app, when the earbuds case is opened. Needs "Display over other apps".
+ * app, when the earbuds case is opened. Like on iPhone it stays until the
+ * case is closed or the user dismisses it (safety limit MAX_SHOW_MS).
+ * Needs "Display over other apps".
  */
 object BudsOverlay {
     private const val TAG = "BudsOverlay"
-    private const val SHOW_MS = 7_000L
-    private var current: View? = null
+    const val MAX_SHOW_MS = 60_000L
+    private var dismissCurrent: (() -> Unit)? = null
+
+    /** Hides the card if shown (e.g. case closed). */
+    fun dismiss() {
+        Handler(Looper.getMainLooper()).post { dismissCurrent?.invoke() }
+    }
 
     fun canShow(ctx: Context): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Settings.canDrawOverlays(ctx)
@@ -39,7 +45,7 @@ object BudsOverlay {
         ctx: Context,
         title: String,
         items: List<Item>,
-        pending: BroadcastReceiver.PendingResult?,
+        onDismiss: () -> Unit,
     ): Boolean {
         if (!canShow(ctx)) return false
         val app = ctx.applicationContext
@@ -50,7 +56,7 @@ object BudsOverlay {
             TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), app.resources.displayMetrics,
         ).toInt()
 
-        current?.let { runCatching { wm.removeView(it) } }
+        dismissCurrent?.invoke()
 
         val card = LinearLayout(app).apply {
             orientation = LinearLayout.VERTICAL
@@ -63,6 +69,17 @@ object BudsOverlay {
             elevation = dp(12).toFloat()
         }
 
+        val close = TextView(app).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#B8B5C0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            gravity = Gravity.END
+            setPadding(dp(8), 0, 0, 0)
+        }
+        card.addView(close, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ))
         card.addView(TextView(app).apply {
             text = title
             setTextColor(Color.WHITE)
@@ -126,19 +143,22 @@ object BudsOverlay {
         ).apply { gravity = Gravity.BOTTOM }
 
         var finished = false
-        fun dismiss() {
-            if (finished) return
-            finished = true
-            root.animate().translationY(root.height.toFloat() + dp(40)).alpha(0f)
-                .setDuration(220).withEndAction {
-                    runCatching { wm.removeView(root) }
-                    if (current === root) current = null
-                    runCatching { pending?.finish() }
-                }.start()
+        lateinit var hide: () -> Unit
+        hide = {
+            if (!finished) {
+                finished = true
+                if (dismissCurrent === hide) dismissCurrent = null
+                runCatching { onDismiss() }
+                root.animate().translationY(root.height.toFloat() + dp(40)).alpha(0f)
+                    .setDuration(220).withEndAction {
+                        runCatching { wm.removeView(root) }
+                    }.start()
+            }
         }
 
+        close.setOnClickListener { hide() }
         root.setOnClickListener {
-            dismiss()
+            hide()
             runCatching {
                 app.startActivity(
                     Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
@@ -150,9 +170,9 @@ object BudsOverlay {
             root.alpha = 0f
             root.translationY = dp(200).toFloat()
             wm.addView(root, params)
-            current = root
+            dismissCurrent = hide
             root.animate().translationY(0f).alpha(1f).setDuration(280).start()
-            main.postDelayed({ dismiss() }, SHOW_MS)
+            main.postDelayed({ hide() }, MAX_SHOW_MS)
             true
         } catch (e: Exception) {
             Log.w(TAG, "overlay failed", e)
