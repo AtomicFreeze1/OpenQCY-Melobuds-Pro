@@ -92,26 +92,40 @@ object BudsPopup {
         }
     }
 
-    fun onScanResults(ctx: Context, results: List<ScanResult>) {
-        val result = results.lastOrNull() ?: return
-        val data = result.scanRecord?.getManufacturerSpecificData(QCY_COMPANY_ID) ?: return
-        if (data.size < 20) return
+    fun onScanResults(
+        ctx: Context,
+        results: List<ScanResult>,
+        pending: BroadcastReceiver.PendingResult? = null,
+    ) {
+        val result = results.lastOrNull()
+        val data = result?.scanRecord?.getManufacturerSpecificData(QCY_COMPANY_ID)
+        if (data == null || data.size < 20) { pending?.finish(); return }
         val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
         val lastSeen = prefs.getLong(KEY_LAST_SEEN, 0L)
         prefs.edit().putLong(KEY_LAST_SEEN, now).apply()
-        if (now - lastSeen < ABSENCE_MS) return
+        if (now - lastSeen < ABSENCE_MS) { pending?.finish(); return }
 
         val vendorId = ((data[0].toInt() and 0xFF) shl 8) or (data[1].toInt() and 0xFF)
         fun level(b: Byte) = b.toInt() and 0x7F
         fun charging(b: Byte) = (b.toInt() and 0x80) != 0
+        val name = productName(vendorId)
+        val items = listOf(
+            BudsOverlay.Item("L", level(data[5]), charging(data[5])),
+            BudsOverlay.Item("R", level(data[6]), charging(data[6])),
+            BudsOverlay.Item("Case", level(data[7]), charging(data[7])),
+        ).filter { it.level in 1..100 }
+        // Preferred: AirPods-style card over the screen. Falls back to a
+        // heads-up notification without "Display over other apps".
+        if (BudsOverlay.show(ctx, name, items, pending)) return
         showPopup(
             ctx,
-            productName(vendorId),
+            name,
             level(data[5]), charging(data[5]),
             level(data[6]), charging(data[6]),
             level(data[7]), charging(data[7]),
         )
+        pending?.finish()
     }
 
     private fun productName(vendorId: Int) = when (vendorId) {
@@ -195,7 +209,8 @@ class BudsScanReceiver : BroadcastReceiver() {
                 @Suppress("DEPRECATION")
                 intent.getParcelableArrayListExtra(BluetoothLeScanner.EXTRA_LIST_SCAN_RESULT)
             } ?: return
-        BudsPopup.onScanResults(context, results)
+        // Keep the process alive while the overlay card is on screen.
+        BudsPopup.onScanResults(context, results, goAsync())
     }
 }
 
