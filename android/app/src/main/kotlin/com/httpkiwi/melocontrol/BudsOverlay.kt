@@ -35,7 +35,7 @@ import android.widget.TextView
  */
 object BudsOverlay {
     private const val TAG = "BudsOverlay"
-    const val MAX_SHOW_MS = 30_000L
+    const val MAX_SHOW_MS = 10_000L
     /** No advertisement for this long = case closed / earbuds gone. */
     private const val GONE_MS = 5_000L
     /** Small delay so the user still sees the change, like on iPhone. */
