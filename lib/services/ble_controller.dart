@@ -216,8 +216,41 @@ class BleController extends ChangeNotifier {
 
   Future<void> _establishLink(DiscoveredDevice device) async {
     await _ensureAdapterOn();
-    final bleDevice = await _resolveConnectTarget(device);
+    var bleDevice = await _resolveConnectTarget(device);
 
+    try {
+      await _connectAndSetupGatt(bleDevice);
+    } on StateError catch (e) {
+      // The system-connected device picked by _resolveConnectTarget may be a
+      // different identity than the advertisement the user tapped, and may not
+      // expose the QCY service. Fall back to the scanned device itself.
+      final scanned = device.bleDevice;
+      final sameDevice = scanned.remoteId.str.toUpperCase() ==
+          bleDevice.remoteId.str.toUpperCase();
+      if (sameDevice || !e.message.contains('QCY GATT service not found')) {
+        rethrow;
+      }
+      debugPrint('QCY service missing on ${bleDevice.remoteId}; '
+          'retrying with scanned device ${scanned.remoteId}');
+      try {
+        await bleDevice.disconnect();
+      } catch (_) {}
+      bleDevice = scanned;
+      await _connectAndSetupGatt(bleDevice);
+    }
+    await _subscribeNotifications();
+
+    final battery = await readBattery();
+    final firmware = await readFirmware();
+    _session = _session?.copyWith(battery: battery, firmware: firmware);
+
+    await syncSettingsFromDevice();
+
+    await _connSub?.cancel();
+    _connSub = bleDevice.connectionState.listen(_onConnectionStateChanged);
+  }
+
+  Future<void> _connectAndSetupGatt(BluetoothDevice bleDevice) async {
     await bleDevice.connect(timeout: const Duration(seconds: 25));
     await bleDevice.connectionState
         .where((s) => s == BluetoothConnectionState.connected)
@@ -231,16 +264,6 @@ class BleController extends ChangeNotifier {
     }
 
     await _setupGatt(bleDevice);
-    await _subscribeNotifications();
-
-    final battery = await readBattery();
-    final firmware = await readFirmware();
-    _session = _session?.copyWith(battery: battery, firmware: firmware);
-
-    await syncSettingsFromDevice();
-
-    await _connSub?.cancel();
-    _connSub = bleDevice.connectionState.listen(_onConnectionStateChanged);
   }
 
   void _onConnectionStateChanged(BluetoothConnectionState state) {
@@ -373,6 +396,19 @@ class BleController extends ChangeNotifier {
       lastServices = await device.discoverServices(timeout: 20);
       qcyService = _findQcyService(lastServices);
       if (qcyService != null) break;
+
+      // Android caches the GATT table of bonded devices. If the earbuds
+      // changed their service layout (firmware update, reset, other app),
+      // the cached table can lack the QCY service. Clear it and rediscover.
+      if (attempt == 0 && !kIsWeb && Platform.isAndroid) {
+        try {
+          debugPrint('QCY service not in GATT table; clearing Android GATT cache');
+          await device.clearGattCache();
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+        } catch (e) {
+          debugPrint('clearGattCache failed: $e');
+        }
+      }
     }
 
     if (qcyService == null) {
