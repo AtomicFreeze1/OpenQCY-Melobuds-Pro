@@ -63,9 +63,9 @@ class EqWriter {
     this.limitDb = 8,
     this.settle = const Duration(milliseconds: 300),
     this.callTimeout = const Duration(seconds: 3),
-    EqWriteMethod? preferred,
+    this.preferred,
     this.directFormat = EqFormat.v2,
-  }) : preferred = preferred;
+  });
 
   final EqTransport _t;
   final double limitDb;
