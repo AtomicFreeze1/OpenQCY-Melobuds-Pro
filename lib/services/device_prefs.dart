@@ -88,6 +88,20 @@ class DevicePrefs {
     await _prefs.remove(_lastDeviceKey);
   }
 
+  /// EQ delivery method that worked last time ("charV2", "cmdV2", ...).
+  String? get eqMethod => _prefs.getString('eq_method');
+  Future<void> setEqMethod(String value) => _prefs.setString('eq_method', value);
+
+  /// Whether the earbuds honour EQ master gain (null = unknown).
+  bool? get eqMasterGainSupported => _prefs.getBool('eq_master_gain');
+  Future<void> setEqMasterGainSupported(bool value) =>
+      _prefs.setBool('eq_master_gain', value);
+
+  /// Saved tone controls for the EQ editor (JSON), per device id.
+  String? eqTone(String deviceId) => _prefs.getString('eq_tone_$deviceId');
+  Future<void> setEqTone(String deviceId, String json) =>
+      _prefs.setString('eq_tone_$deviceId', json);
+
   static Future<DevicePrefs> load() async {
     return DevicePrefs(await SharedPreferences.getInstance());
   }

@@ -8,6 +8,7 @@ import '../core/qcy/advertisement.dart';
 import '../core/qcy/anc.dart';
 import '../core/qcy/commands.dart';
 import '../core/qcy/eq.dart';
+import '../core/qcy/eq_writer.dart';
 import '../core/qcy/guids.dart';
 import '../core/qcy/key_function.dart';
 import '../core/qcy/packet.dart';
@@ -47,6 +48,11 @@ class BleController extends ChangeNotifier {
   bool _pendingReconnect = false;
   bool _reconnectLoopRunning = false;
   Completer<EqParams?>? _eqReadCompleter;
+  late final EqWriter _eqWriter = EqWriter(
+    _EqLink(this),
+    callTimeout: const Duration(seconds: 5),
+  );
+  bool _eqWriterLoaded = false;
 
   SavedDevice? get lastDevice => _prefs?.lastDevice;
   bool get autoReconnect => _prefs?.autoReconnect ?? true;
@@ -703,7 +709,10 @@ class BleController extends ChangeNotifier {
 
   Future<void> setEqPreset(int index) async {
     final params = await _applyEqPreset(index);
-    if (params == null && _session != null) {
+    // Only mark the preset as selected if the earbuds did not refuse it.
+    if (params == null &&
+        _session != null &&
+        lastEqStatus != EqWriteStatus.rejected) {
       _session = _session!.copyWith(
         settings: _session!.settings.copyWith(eqPresetIndex: index),
       );
@@ -715,19 +724,13 @@ class BleController extends ChangeNotifier {
   Future<EqParams?> applyEqPreset(int index) => _applyEqPreset(index);
 
   Future<EqParams?> _applyEqPreset(int index) async {
-    final eq = _eqChar;
-    if (eq != null) {
-      try {
-        await eq.write(buildEqDirectPreset(index), withoutResponse: true);
-      } catch (_) {
-        await _send(buildEqPresetSelectCommand(index));
-      }
-    } else {
-      await _send(buildEqPresetSelectCommand(index));
+    await _loadEqWriterState();
+    final result = await _eqWriter.applyPreset(index);
+    lastEqStatus = result.status;
+    var params = result.deviceState;
+    if (params == null && result.status == EqWriteStatus.sentUnconfirmed) {
+      params = await _fetchEqParams();
     }
-
-    await Future<void>.delayed(const Duration(milliseconds: 250));
-    final params = await _fetchEqParams();
     if (params != null && _session != null) {
       _session = _session!.copyWith(
         settings: _session!.settings.copyWith(
@@ -735,13 +738,52 @@ class BleController extends ChangeNotifier {
           eqParams: params,
         ),
       );
-      notifyListeners();
     }
+    notifyListeners();
     return params;
   }
 
-  Future<EqParams?> _fetchEqParams({int expectedBands = 10}) async {
-    for (var attempt = 0; attempt < 6; attempt++) {
+  /// Result of the last EQ write (shown in the EQ screen).
+  EqWriteStatus? lastEqStatus;
+
+  Future<void> _loadEqWriterState() async {
+    if (_eqWriterLoaded) return;
+    await initPrefs();
+    final m = _prefs?.eqMethod;
+    for (final v in EqWriteMethod.values) {
+      if (v.name == m) _eqWriter.preferred = v;
+    }
+    _eqWriter.masterGainSupported = _prefs?.eqMasterGainSupported;
+    _eqWriterLoaded = true;
+  }
+
+  Future<void> _saveEqWriterState() async {
+    final m = _eqWriter.preferred;
+    if (m != null) await _prefs?.setEqMethod(m.name);
+    final g = _eqWriter.masterGainSupported;
+    if (g != null) await _prefs?.setEqMasterGainSupported(g);
+  }
+
+  /// Raw write to the EQ characteristic. Returns false if it doesn't exist.
+  Future<bool> _writeEqChar(List<int> data) async {
+    final char = _eqChar;
+    if (char == null) return false;
+    final props = char.properties;
+    final withResponse = props.write || !props.writeWithoutResponse;
+    final mtu = _connected?.mtuNow ?? 23;
+    await char.write(
+      data,
+      withoutResponse: !withResponse,
+      allowLongWrite: withResponse && data.length > mtu - 3,
+    );
+    return true;
+  }
+
+  Future<EqParams?> _fetchEqParams({
+    int expectedBands = 10,
+    int attempts = 6,
+  }) async {
+    for (var attempt = 0; attempt < attempts; attempt++) {
       if (attempt > 0) {
         await Future<void>.delayed(
           Duration(milliseconds: 120 + attempt * 100),
@@ -771,7 +813,9 @@ class BleController extends ChangeNotifier {
     try {
       final data = await char.read();
       if (data.isEmpty) return null;
-      return parseEqData(data);
+      final format = detectEqFormat(data, expectedBands: 10);
+      if (format != null) _eqWriter.directFormat = format;
+      return parseEqData(data, expectedBands: 10);
     } catch (e) {
       debugPrint('EQ characteristic read failed: $e');
       return null;
@@ -814,20 +858,29 @@ class BleController extends ChangeNotifier {
     }
   }
 
-  Future<void> setEqParams(EqParams params) async {
-    await _send(buildEqV2Command(params));
-    _session = _session?.copyWith(
-      settings: _session!.settings.copyWith(
-        eqPresetIndex: params.presetIndex,
-        eqParams: params,
-      ),
-    );
+  /// Sends a full EQ curve, verifies it on the earbuds and falls back to
+  /// other delivery methods if needed. Never throws.
+  Future<EqWriteResult> setEqParams(EqParams params) async {
+    if (_commandChar == null) {
+      return const EqWriteResult(EqWriteStatus.rejected);
+    }
+    await _loadEqWriterState();
+    final result = await _eqWriter.apply(params);
+    if (result.status == EqWriteStatus.superseded) return result;
+    lastEqStatus = result.status;
+    await _saveEqWriterState();
+    final state = result.deviceState ??
+        (result.ok ? params : _session?.settings.eqParams);
+    if (state != null && _session != null) {
+      _session = _session!.copyWith(
+        settings: _session!.settings.copyWith(
+          eqPresetIndex: state.presetIndex,
+          eqParams: state,
+        ),
+      );
+    }
     notifyListeners();
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    try {
-      await _send(buildRequestDataCommand(0x22));
-    } catch (_) {}
-    await Future<void>.delayed(const Duration(milliseconds: 150));
+    return result;
   }
 
   Future<void> setDeviceName(String name) async {
@@ -928,4 +981,19 @@ class BleController extends ChangeNotifier {
     disconnect();
     super.dispose();
   }
+}
+
+/// Connects the pure [EqWriter] logic to the live BLE link.
+class _EqLink implements EqTransport {
+  _EqLink(this._c);
+  final BleController _c;
+
+  @override
+  Future<void> sendCommand(List<int> packet) => _c._send(packet);
+
+  @override
+  Future<bool> writeEqCharacteristic(List<int> data) => _c._writeEqChar(data);
+
+  @override
+  Future<EqParams?> readBack() => _c._fetchEqParams(attempts: 2);
 }

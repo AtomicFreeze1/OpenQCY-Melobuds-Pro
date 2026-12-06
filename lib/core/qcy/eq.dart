@@ -137,8 +137,41 @@ EqParams? parseEqV1Params(List<int> params) {
   );
 }
 
-EqParams? parseEqData(List<int> data) {
-  return parseEqV2Params(data) ?? parseEqV1Params(data);
+/// Which on-air layout an EQ payload uses.
+enum EqFormat { v1, v2 }
+
+/// Detects v1 (6 bytes/band) vs v2 (7 bytes/band) from the payload length.
+/// Trying v2 first on a v1 payload would silently produce garbage bands.
+EqFormat? detectEqFormat(List<int> data, {int? expectedBands}) {
+  if (data.length < 3) return null;
+  final body = data.length - 3;
+  if (expectedBands != null) {
+    if (body == expectedBands * 7) return EqFormat.v2;
+    if (body == expectedBands * 6) return EqFormat.v1;
+  }
+  final v2 = body > 0 && body % 7 == 0;
+  final v1 = body > 0 && body % 6 == 0;
+  if (v2 && !v1) return EqFormat.v2;
+  if (v1 && !v2) return EqFormat.v1;
+  if (v1 && v2) {
+    // e.g. 42 bytes: 6 bands v2 or 7 bands v1. Prefer the plausible one.
+    final asV2 = parseEqV2Params(data);
+    if (asV2 != null && _plausible(asV2)) return EqFormat.v2;
+    return EqFormat.v1;
+  }
+  return null;
+}
+
+bool _plausible(EqParams p) => p.bands.every(
+      (b) => b.freqHz >= 10 && b.freqHz <= 24000 && b.gainDb.abs() <= 12.8,
+    );
+
+EqParams? parseEqData(List<int> data, {int? expectedBands}) {
+  return switch (detectEqFormat(data, expectedBands: expectedBands)) {
+    EqFormat.v2 => parseEqV2Params(data),
+    EqFormat.v1 => parseEqV1Params(data),
+    null => null,
+  };
 }
 
 /// Parse EQ v2 notify / request-data payload (after opcode byte).
@@ -194,4 +227,70 @@ String formatFrequency(int hz) {
     return k == k.roundToDouble() ? '${k.round()}k' : '${k.toStringAsFixed(1)}k';
   }
   return '$hz';
+}
+
+/// Body bytes for command 0x20 (v1, 6 bytes per band, no bandType).
+List<int> buildEqV1Body(EqParams params, {double gainLimitDb = 12.7}) {
+  final out = <int>[params.presetIndex];
+  _writeInt16Le(out, (params.masterGainDb * 100).round());
+  for (final band in params.bands) {
+    _writeUint16Le(out, band.freqHz);
+    _writeInt16Le(out, _clampGainCentidb(band.gainDb, gainLimitDb));
+    _writeUint16Le(out, (band.q * 100).round());
+  }
+  return out;
+}
+
+/// Payload for a direct write to the EQ characteristic (0000000B):
+/// the same layout the characteristic returns on read, without framing.
+List<int> buildEqDirectBody(EqParams params, EqFormat format) =>
+    format == EqFormat.v1 ? buildEqV1Body(params) : buildEqV2Body(params);
+
+/// Relative weight of the bass control per band frequency (low shelf).
+double bassWeight(int freqHz) {
+  if (freqHz <= 62) return 1.0;
+  if (freqHz <= 125) return 0.75;
+  if (freqHz <= 250) return 0.35;
+  return 0.0;
+}
+
+double _clampDb(double v, double limit) =>
+    v.isNaN ? 0 : v.clamp(-limit, limit).toDouble();
+
+/// Applies the bass control on top of the user's band curve. Every band is
+/// clamped to the device limit, so no combination can exceed it.
+List<EqBand> shapeBands(
+  List<EqBand> base, {
+  double bassDb = 0,
+  double limitDb = 8,
+}) {
+  final bass = _clampDb(bassDb, limitDb);
+  return [
+    for (final b in base)
+      b.copyWith(
+        gainDb: _clampDb(b.gainDb + bass * bassWeight(b.freqHz), limitDb),
+      ),
+  ];
+}
+
+/// Folds a master gain into the bands for devices that ignore master gain.
+List<EqBand> foldGainIntoBands(
+  List<EqBand> bands,
+  double gainDb, {
+  double limitDb = 8,
+}) =>
+    [
+      for (final b in bands)
+        b.copyWith(gainDb: _clampDb(b.gainDb + gainDb, limitDb)),
+    ];
+
+/// True if the device reports the same curve (by frequency) within [tolDb].
+bool eqBandsMatch(List<EqBand> want, List<EqBand> got, {double tolDb = 0.6}) {
+  if (want.isEmpty || got.length < want.length) return false;
+  for (final w in want) {
+    final g = got.where((b) => b.freqHz == w.freqHz).toList();
+    if (g.isEmpty) return false;
+    if ((g.first.gainDb - w.gainDb).abs() > tolDb) return false;
+  }
+  return true;
 }
